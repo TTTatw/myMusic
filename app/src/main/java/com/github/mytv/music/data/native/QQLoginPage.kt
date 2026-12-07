@@ -111,6 +111,18 @@ internal object QQLoginPage {
         current.destroy()
     }
 
+    /** 退出或重新扫码登录前清空 WebView 残留的 ptlogin/graph Cookie，避免自动回登旧态。 */
+    suspend fun clearCookies() {
+        close()
+        withContext(Dispatchers.Main) {
+            runCatching {
+                val cm = CookieManager.getInstance()
+                cm.removeAllCookies(null)
+                cm.flush()
+            }
+        }
+    }
+
     private suspend fun <T> withPage(block: suspend (LoginPage) -> T): T? {
         val current = page ?: return null
         if (!current.isAlive) return null

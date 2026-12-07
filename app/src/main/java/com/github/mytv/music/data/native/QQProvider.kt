@@ -37,6 +37,7 @@ import java.io.ByteArrayOutputStream
 import java.io.File
 import java.net.URI
 import java.net.URLDecoder
+import java.security.MessageDigest
 import java.util.Base64
 import java.util.Locale
 import java.util.UUID
@@ -94,25 +95,106 @@ class QQProvider : BaseNativeProvider(QQ_INFO) {
     }
 
     private suspend fun searchSongsInternal(cookie: String, keyword: String, page: Int, limit: Int): List<Song> {
-        val url = QQ_SEARCH_API + "?" + qqQuery(
-            "w" to keyword,
-            "format" to "json",
-            "p" to page.toString(),
-            "n" to limit.toString(),
-        )
-        val body = NativeHttp.get(
-            url,
-            headers = mapOf("Referer" to QQ_SEARCH_REFERER),
-            cookie = "",
-            randomIp = true,
-            userAgent = QQ_USER_AGENT,
-        )
-        val response = json.decodeFromString<QQSearchResponse>(body)
+        val items = searchSongsViaMusicu(keyword, page, limit)
         val isVip = isVipAccount(cookie)
-        return response.data.song.list.mapNotNull { item ->
+        return items.mapNotNull { item ->
             if (!isVip && item.pay.payplay == 1) return@mapNotNull null
             songOfSearch(item)
         }
+    }
+
+    private suspend fun searchSongsViaMusicu(keyword: String, page: Int, limit: Int): List<QQSearchItem> {
+        val payload = buildJsonObject {
+            putJsonObject("comm") {
+                put("ct", "11")
+                put("cv", "1003006")
+                put("v", "1003006")
+                put("os_ver", "12")
+                put("phonetype", "0")
+                put("devicelevel", "31")
+                put("tmeAppID", "qqmusiclight")
+                put("nettype", "NETWORK_WIFI")
+            }
+            putJsonObject("req") {
+                put("module", "music.search.SearchCgiService")
+                put("method", "DoSearchForQQMusicDesktop")
+                putJsonObject("param") {
+                    put("search_type", 0)
+                    put("query", keyword)
+                    put("page_num", page)
+                    put("num_per_page", limit)
+                    put("grp", 1)
+                }
+            }
+        }.toString()
+        val sign = qqZzcSign(payload)
+        val url = "https://u6.y.qq.com/cgi-bin/musics.fcg?sign=$sign&format=json&inCharset=utf8&outCharset=utf-8"
+        val response = NativeHttp.postJson(
+            url,
+            payload,
+            headers = mapOf(
+                "Referer" to "https://y.qq.com/",
+                "Origin" to "https://y.qq.com",
+            ),
+            cookie = "",
+            randomIp = true,
+            userAgent = QQ_WINDOWS_USER_AGENT,
+        )
+        val parsed = json.decodeFromString<QQMusicuSearchResponse>(response.body)
+        if (parsed.code != 0 || parsed.req.code != 0) {
+            throw IllegalStateException("qq search api error code: ${parsed.code}/${parsed.req.code}")
+        }
+        return parsed.req.data.body.song.list.mapNotNull { item ->
+            val songMid = item.mid.trim()
+            val songName = firstNonEmpty(item.name, item.title)
+            if (songMid.isEmpty() || songName.isEmpty()) return@mapNotNull null
+            QQSearchItem(
+                songid = item.id,
+                type = item.type,
+                songname = songName,
+                songmid = songMid,
+                albumname = firstNonEmpty(item.album.name, item.album.title),
+                albummid = item.album.mid.trim(),
+                interval = item.interval,
+                size128 = item.file.size128mp3,
+                size320 = item.file.size320mp3,
+                sizeflac = item.file.sizeFlac,
+                singer = item.singer,
+                pay = QQPay(
+                    paydownload = item.pay.payDown,
+                    payplay = item.pay.payPlay,
+                    paytrackprice = item.pay.priceTrack,
+                ),
+            )
+        }
+    }
+
+    private fun qqZzcSign(payload: String): String {
+        val digest = MessageDigest.getInstance("SHA-1").digest(payload.toByteArray(Charsets.UTF_8))
+        val hex = buildString(digest.size * 2) {
+            for (b in digest) {
+                val v = b.toInt() and 0xff
+                append(HEX_UPPER[v ushr 4])
+                append(HEX_UPPER[v and 0x0f])
+            }
+        }
+        val p1Idx = intArrayOf(23, 14, 6, 36, 16, 40, 7, 19)
+        val p2Idx = intArrayOf(16, 1, 32, 12, 19, 27, 8, 5)
+        val scramble = intArrayOf(89, 39, 179, 150, 218, 82, 58, 252, 177, 52, 186, 123, 120, 64, 242, 133, 143, 161, 121, 179)
+        val part1 = buildString {
+            for (i in p1Idx) if (i < hex.length) append(hex[i])
+        }
+        val part2 = buildString {
+            for (i in p2Idx) append(hex[i])
+        }
+        val xored = ByteArray(20) { i ->
+            (scramble[i] xor (digest[i].toInt() and 0xff)).toByte()
+        }
+        val b64 = Base64.getEncoder().encodeToString(xored)
+            .replace("/", "")
+            .replace("+", "")
+            .replace("=", "")
+        return ("zzc$part1$b64$part2").lowercase(Locale.ROOT)
     }
 
     override suspend fun parseSong(cookie: String, link: String): Song {
@@ -1026,22 +1108,8 @@ class QQProvider : BaseNativeProvider(QQ_INFO) {
     override suspend fun searchArtists(cookie: String, keyword: String): List<Playlist> {
         // 歌手分类接口（client_search_cp 的 t=9）已经整体 500，改从单曲搜索结果里取歌手，
         // 见 [qqArtistsFromSongs]
-        val url = QQ_SEARCH_API + "?" + qqQuery(
-            "w" to keyword,
-            "format" to "json",
-            "p" to "1",
-            "n" to QQ_ARTIST_SEARCH_SONGS.toString(),
-        )
-        val body = NativeHttp.get(
-            url,
-            headers = mapOf("Referer" to QQ_SEARCH_REFERER),
-            cookie = "",
-            randomIp = true,
-            userAgent = QQ_USER_AGENT,
-        )
-        val artists = qqArtistsFromSongs(
-            json.decodeFromString<QQSearchResponse>(body).data.song.list.flatMap { it.singer },
-        )
+        val items = searchSongsViaMusicu(keyword, 1, QQ_ARTIST_SEARCH_SONGS)
+        val artists = qqArtistsFromSongs(items.flatMap { it.singer })
         if (artists.isEmpty()) throw IllegalStateException("no artists found")
         return artists
     }
@@ -1386,8 +1454,20 @@ class QQProvider : BaseNativeProvider(QQ_INFO) {
             if (favorite.trackCount > 0) addPlaylist(favorite)
         }
 
+        val musicKey = firstNonEmpty(
+            cookieValue(cookie, "qm_keyst"),
+            cookieValue(cookie, "qqmusic_key"),
+            cookieValue(cookie, "musickey"),
+            cookieValue(cookie, "music_key"),
+            cookieValue(cookie, "p_skey"),
+            cookieValue(cookie, "skey"),
+        )
+        val gtk = if (musicKey.isBlank()) 5381 else gtk33(musicKey)
         val url = QQ_USER_CREATED_API + "?" + qqQuery(
             "hostuin" to uin,
+            "loginUin" to uin,
+            "g_tk" to gtk.toString(),
+            "g_tk_new_20200303" to gtk.toString(),
             "sin" to ((safePage - 1) * safeLimit).toString(),
             "size" to safeLimit.toString(),
             "format" to "json",
@@ -1403,6 +1483,10 @@ class QQProvider : BaseNativeProvider(QQ_INFO) {
         )
         val response = json.decodeFromString<QQUserPlaylistResponse>(body)
         if (response.code != 0) {
+            runCatching { fetchProfileOrderPlaylists(cookie, uin, safePage, safeLimit) }
+                .getOrNull()
+                ?.forEach(::addPlaylist)
+            if (playlists.isNotEmpty()) return playlists
             throw IllegalStateException("qq user playlist api error: ${response.message} (code ${response.code})")
         }
 
@@ -2457,6 +2541,7 @@ class QQProvider : BaseNativeProvider(QQ_INFO) {
      * WebView 起不来（没有前台 Activity 等）时退回原生取码，二维码至少能显示。
      */
     private suspend fun createQqLogin(sessionId: String): QRCreateResult {
+        runCatching { QQLoginPage.clearCookies() }
         val pageUrl = qqLoginPageUrl()
         val pageUp = runCatching { QQLoginPage.begin(pageUrl) }.getOrDefault(false)
         if (pageUp) {
@@ -2658,14 +2743,16 @@ class QQProvider : BaseNativeProvider(QQ_INFO) {
         message: String,
     ): QRCheckResult {
         return try {
-            val early = normalizeQQMusicCookies(cookies)
+            // 仅当原始 cookies 已含 QQ 音乐真正的 qm_keyst / qqmusic_key / musickey 时才提前返回；
+            // 不能先调 normalizeQQMusicCookies，否则它会把 ptlogin 的 p_skey 填进 qm_keyst 导致短路跳过 OAuth 换 key。
             if (firstNonEmpty(
-                    early["qm_keyst"].orEmpty(),
-                    early["qqmusic_key"].orEmpty(),
-                    early["musickey"].orEmpty(),
+                    cookies["qm_keyst"].orEmpty(),
+                    cookies["qqmusic_key"].orEmpty(),
+                    cookies["musickey"].orEmpty(),
+                    cookies["music_key"].orEmpty(),
                 ).isNotEmpty()
             ) {
-                return QRCheckResult("success", message, joinCookies(early))
+                return QRCheckResult("success", message, joinCookies(normalizeQQMusicCookies(cookies)))
             }
             val pSkey = firstNonEmpty(cookies["p_skey"].orEmpty(), cookies["skey"].orEmpty()).trim()
             if (pSkey.isEmpty()) return QRCheckResult("failed", "qq login missing p_skey", "")
@@ -2747,17 +2834,20 @@ class QQProvider : BaseNativeProvider(QQ_INFO) {
                 )
             }
             for ((name, value) in qqWxLoginDataCookies(parsed.req.data)) {
-                if (cookies[name].isNullOrEmpty()) cookies[name] = value
+                if (value.isNotBlank() && (cookies[name].isNullOrEmpty() || name in setOf("qm_keyst", "qqmusic_key", "musickey", "qm_str_musicid"))) {
+                    cookies[name] = value
+                }
             }
-            val normalized = normalizeQQMusicCookies(cookies)
             if (firstNonEmpty(
-                    normalized["qm_keyst"].orEmpty(),
-                    normalized["qqmusic_key"].orEmpty(),
-                    normalized["musickey"].orEmpty(),
+                    cookies["qm_keyst"].orEmpty(),
+                    cookies["qqmusic_key"].orEmpty(),
+                    cookies["musickey"].orEmpty(),
+                    cookies["music_key"].orEmpty(),
                 ).isEmpty()
             ) {
                 return QRCheckResult("failed", "qq music login missing qm_keyst", "")
             }
+            val normalized = normalizeQQMusicCookies(cookies)
             QRCheckResult("success", message, joinCookies(normalized))
         } catch (error: Exception) {
             QRCheckResult("failed", error.message ?: "qq login failed", "")
@@ -3424,6 +3514,68 @@ internal fun qqMembershipLabel(data: JsonObject?): String? {
 
 @Serializable
 private data class QQSearchResponse(val data: QQSearchData = QQSearchData())
+
+@Serializable
+private data class QQMusicuSearchResponse(
+    val code: Int = 0,
+    val req: QQMusicuSearchReq = QQMusicuSearchReq(),
+)
+
+@Serializable
+private data class QQMusicuSearchReq(
+    val code: Int = 0,
+    val data: QQMusicuSearchData = QQMusicuSearchData(),
+)
+
+@Serializable
+private data class QQMusicuSearchData(
+    val body: QQMusicuSearchBody = QQMusicuSearchBody(),
+)
+
+@Serializable
+private data class QQMusicuSearchBody(
+    val song: QQMusicuSearchSong = QQMusicuSearchSong(),
+)
+
+@Serializable
+private data class QQMusicuSearchSong(
+    val list: List<QQMusicuSearchItem> = emptyList(),
+)
+
+@Serializable
+private data class QQMusicuSearchItem(
+    val id: Long = 0,
+    val mid: String = "",
+    val name: String = "",
+    val title: String = "",
+    val type: Int = 0,
+    val interval: Int = 0,
+    val singer: List<QQSinger> = emptyList(),
+    val album: QQMusicuSearchAlbum = QQMusicuSearchAlbum(),
+    val pay: QQMusicuSearchPay = QQMusicuSearchPay(),
+    val file: QQMusicuSearchFile = QQMusicuSearchFile(),
+)
+
+@Serializable
+private data class QQMusicuSearchAlbum(
+    val mid: String = "",
+    val name: String = "",
+    val title: String = "",
+)
+
+@Serializable
+private data class QQMusicuSearchPay(
+    @SerialName("pay_down") val payDown: Int = 0,
+    @SerialName("pay_play") val payPlay: Int = 0,
+    @SerialName("price_track") val priceTrack: Int = 0,
+)
+
+@Serializable
+private data class QQMusicuSearchFile(
+    @SerialName("size_128mp3") val size128mp3: Long = 0,
+    @SerialName("size_320mp3") val size320mp3: Long = 0,
+    @SerialName("size_flac") val sizeFlac: Long = 0,
+)
 
 /** 一个音质档在 vkey 接口里的 filename 前缀与扩展名。 */
 internal data class QQQualityCandidate(

@@ -9292,6 +9292,9 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
         resolver.clearCache()
         searchEngine.clearCache()
         app.settings.cookie(providerId, "")
+        if (providerId == "qq") {
+            com.github.mytv.music.data.native.QQLoginPage.clearCookies()
+        }
         app.sync.onLocalChange()
         accountInfoJobs.remove(providerId)?.cancel()
         _accountProfiles.update { it - providerId }
